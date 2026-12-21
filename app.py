@@ -1,3 +1,5 @@
+import threading
+import time
 from typing import Any, Dict, Optional
 from flask import Flask, jsonify, request
 import requests
@@ -8,6 +10,24 @@ from owner_commands import handle_owner_command
 from scheduler import run_report_for_business
 
 app = Flask(__name__)
+
+DEDUP_TTL_SECONDS = 3600
+_seen_message_ids: Dict[str, float] = {}
+_seen_lock = threading.Lock()
+
+
+def _is_duplicate_message(message_id: Optional[str]) -> bool:
+    if not message_id:
+        return False
+    now = time.monotonic()
+    with _seen_lock:
+        expired = [k for k, ts in _seen_message_ids.items() if now - ts > DEDUP_TTL_SECONDS]
+        for k in expired:
+            del _seen_message_ids[k]
+        if message_id in _seen_message_ids:
+            return True
+        _seen_message_ids[message_id] = now
+        return False
 
 
 def send_whatsapp_text(phone_number_id: str, to_phone: str, body: Optional[str]) -> None:
@@ -47,12 +67,41 @@ def extract_incoming_message(payload: Dict[str, Any]) -> Optional[Dict[str, str]
         if msg.get("type") != "text":
             return None
         return {
+            "message_id": str(msg.get("id", "")),
             "phone_number_id": str(value["metadata"]["phone_number_id"]),
             "sender_phone": str(msg["from"]),
             "text": msg["text"]["body"].strip(),
         }
     except (KeyError, IndexError, TypeError):
         return None
+
+
+def _process_webhook_payload(data: Dict[str, Any]) -> None:
+    incoming = extract_incoming_message(data)
+    if not incoming:
+        return
+
+    if _is_duplicate_message(incoming.get("message_id")):
+        return
+
+    business = get_business_by_phone_number_id(incoming["phone_number_id"])
+    if not business:
+        return
+
+    sender_phone = incoming["sender_phone"]
+    owner_phone = str(business.get("owner_phone", ""))
+    text = incoming["text"]
+
+    if owner_phone and sender_phone == owner_phone:
+        reply = handle_owner_command(
+            text,
+            business,
+            on_trigger_pdf=run_report_for_business,
+        )
+    else:
+        reply = handle_customer_message(text, sender_phone, business)
+
+    send_whatsapp_text(incoming["phone_number_id"], sender_phone, reply)
 
 
 @app.route("/health", methods=["GET"])
@@ -73,29 +122,8 @@ def verify_webhook():
 @app.route("/webhook", methods=["POST"])
 def webhook():
     data = request.get_json(silent=True) or {}
-    incoming = extract_incoming_message(data)
-    if not incoming:
-        return jsonify({"status": "ignored"}), 200
-
-    business = get_business_by_phone_number_id(incoming["phone_number_id"])
-    if not business:
-        return jsonify({"status": "unknown_business"}), 200
-
-    sender_phone = incoming["sender_phone"]
-    owner_phone = str(business.get("owner_phone", ""))
-    text = incoming["text"]
-
-    if owner_phone and sender_phone == owner_phone:
-        reply = handle_owner_command(
-            text,
-            business,
-            on_trigger_pdf=run_report_for_business,
-        )
-    else:
-        reply = handle_customer_message(text, sender_phone, business)
-
-    send_whatsapp_text(incoming["phone_number_id"], sender_phone, reply)
-    return jsonify({"status": "processed"}), 200
+    threading.Thread(target=_process_webhook_payload, args=(data,), daemon=True).start()
+    return jsonify({"status": "accepted"}), 200
 
 
 if __name__ == "__main__":
